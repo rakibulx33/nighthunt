@@ -1,5 +1,6 @@
 import { C, MAPS, WEATHER } from '../shared/constants.js';
 import { Game } from './game.js';
+import { DIFF_IDS, diffOf } from '../shared/difficulty.js';
 
 /*
  * Rooms, lobby, match flow and scoring. Works with any connection object that has send(obj),
@@ -47,7 +48,8 @@ export class Room {
   constructor(code, onEmpty) {
     this.code = code; this.onEmpty = onEmpty;
     this.members = []; this.nextId = 1; this.hostId = 0;
-    this.cfg = { map: 'random', rounds: 5 };
+    this.cfg = { map: 'random', rounds: 3, diff: 'normal', side: 'random' };
+    this.hunterIds = []; this.wins = { survivors: 0, hunters: 0 };
     this.phase = 'lobby'; this.roundNo = 0; this.game = null; this.timer = null;
   }
   human(m) { return !m.bot; }
@@ -78,7 +80,7 @@ export class Room {
   add(name, bot) {
     const used = new Set(this.members.map((m) => m.color));
     let color = 0; while (used.has(color)) color++;
-    const m = { id: this.nextId++, name, bot, color, ready: bot, conn: null, pts: 0, kills: 0, revives: 0, hunts: 0, tie: 0 };
+    const m = { id: this.nextId++, name, bot, color, ready: bot, conn: null, pts: 0, kills: 0, revives: 0 };
     this.members.push(m);
     return m;
   }
@@ -132,6 +134,8 @@ export class Room {
         if (!host || !lobby) return;
         if (msg.map === 'random' || MAPS.some((x) => x.id === msg.map)) this.cfg.map = msg.map;
         if (ROUND_CHOICES.includes(msg.rounds)) this.cfg.rounds = msg.rounds;
+        if (DIFF_IDS.includes(msg.diff)) this.cfg.diff = msg.diff;
+        if (['random', 'survivor', 'hunter'].includes(msg.side)) this.cfg.side = msg.side;
         return this.sync();
       case 'addBot':
         if (!host || !lobby || this.members.length >= C.MAX_PLAYERS) return;
@@ -162,43 +166,49 @@ export class Room {
 
   // ---------- match flow ----------
   startMatch() {
-    for (const m of this.members) Object.assign(m, { pts: 0, kills: 0, revives: 0, hunts: 0, tie: Math.random() });
-    this.roundNo = 0; this.lastMap = null;
+    for (const m of this.members) Object.assign(m, { pts: 0, kills: 0, revives: 0, escaped: false, fell: false, gain: 0 });
+    this.roundNo = 0; this.lastMap = null; this.wins = { survivors: 0, hunters: 0 };
+    this.hunterIds = this.drawHunters();
     this.nextRound();
     this.last = now(); this.acc = 0;
     clearInterval(this.timer);
     this.timer = setInterval(() => this.loop(), 1000 / C.TICK);
   }
-  /** Whoever has hunted least hunts next; ties go in a random order fixed at match start. */
-  pickHunters() {
+  /** Roles are drawn once and stay for the whole match. A lone human in practice may pick a side. */
+  drawHunters() {
     const n = this.members.length >= 7 ? 2 : 1;
-    return this.members.slice().sort((a, b) => a.hunts - b.hunts || a.tie - b.tie).slice(0, n);
+    const humans = this.members.filter((m) => !m.bot);
+    let pool = this.members.slice().sort(() => Math.random() - 0.5);
+    if (humans.length === 1 && this.cfg.side !== 'random') {
+      const me = humans[0], rest = pool.filter((m) => m !== me);
+      pool = this.cfg.side === 'hunter' ? [me, ...rest] : [...rest, me];
+    }
+    return pool.slice(0, n).map((m) => m.id);
   }
   nextRound() {
     this.roundNo++;
-    const hunters = this.pickHunters();
-    for (const h of hunters) h.hunts++;
-    const sv = this.members.length - hunters.length;
     const mapId = this.cfg.map === 'random' ? pick(MAPS.filter((m) => m.id !== this.lastMap)).id : this.cfg.map;
     this.lastMap = mapId;
-    this.round = {
-      mapId, seed: (Math.random() * 1e9) | 0, weather: pick(['clear', ...Object.keys(WEATHER)]),
-      objective: Math.max(1, Math.min(sv, Math.ceil(sv * (C.OBJ_MIN + Math.random() * (C.OBJ_MAX - C.OBJ_MIN))))),
-      roundTime: this.members.length >= 7 ? C.ROUND_TIME_BIG : C.ROUND_TIME,
-    };
+    this.round = { mapId, seed: (Math.random() * 1e9) | 0, weather: pick(['clear', ...Object.keys(WEATHER)]), difficulty: this.cfg.diff };
     this.game = new Game({
       ...this.round,
-      players: this.members.map((m) => ({ id: m.id, name: m.name, color: m.color, bot: m.bot || !m.conn, role: hunters.includes(m) ? 'hunter' : 'survivor' })),
+      players: this.members.map((m) => ({ id: m.id, name: m.name, color: m.color, bot: m.bot || !m.conn, role: this.hunterIds.includes(m.id) ? 'hunter' : 'survivor' })),
     });
     this.phase = 'intro'; this.wait = C.INTRO;
     this.sync();
     for (const m of this.members) this.send(m, this.roundMsg(m));
   }
   roundMsg(m) {
-    const p = this.game.players.get(m.id);
+    const g = this.game, p = g.players.get(m.id), d = diffOf(this.round.difficulty);
     return {
       t: 'round', n: this.roundNo, of: this.cfg.rounds, ...this.round, intro: this.phase === 'intro' ? this.wait : 0, you: m.id, role: p.role,
-      players: this.game.all.map((q) => ({ id: q.id, name: q.name, color: q.color, role: q.role })),
+      exit: { x: Math.round(g.exit.x), y: Math.round(g.exit.y) }, need: g.need, time: g.roundTime, head: g.head,
+      diff: { id: d.id, name: d.name, switches: g.sw.length, snares: d.snares, locks: d.locks },
+      // Survivors know where everything is from the first second. The hunter learns the switches and the gate, not the crates.
+      switches: g.sw.map((w) => ({ x: Math.round(w.x), y: Math.round(w.y) })),
+      crates: p.role === 'survivor' ? g.crates.map((c) => ({ x: Math.round(c.x), y: Math.round(c.y) })) : [],
+      wins: this.wins,
+      players: g.all.map((q) => ({ id: q.id, name: q.name, color: q.color, role: q.role })),
     };
   }
   loop() {
@@ -223,24 +233,37 @@ export class Room {
   }
   table() {
     return this.members.slice().sort((a, b) => b.pts - a.pts || b.kills - a.kills || b.revives - a.revives)
-      .map((m) => ({ id: m.id, name: m.name, color: m.color, bot: m.bot, pts: m.pts, gain: m.gain || 0, kills: m.kills, revives: m.revives }));
+      .map((m) => ({ id: m.id, name: m.name, color: m.color, bot: m.bot, pts: m.pts, gain: m.gain || 0, kills: m.kills, revives: m.revives, out: m.escaped ? 1 : m.fell ? 2 : 0, role: this.hunterIds.includes(m.id) ? 'hunter' : 'survivor', rs: m.rs || null }));
   }
   endRound() {
     const { winner, reason } = this.game.over;
+    this.wins[winner]++;
     for (const m of this.members) {
       const p = this.game.players.get(m.id);
       if (!p) continue;
       const won = (p.role === 'hunter') === (winner === 'hunters');
-      m.gain = (won ? C.PTS_WIN : 0) + p.stats.kills * C.PTS_KILL + p.stats.revives * C.PTS_REVIVE + (p.stats.survived ? C.PTS_SURVIVE : 0);
+      const st = p.stats;
+      m.gain = (won ? C.PTS_WIN : 0) + st.kills * C.PTS_KILL + st.revives * C.PTS_REVIVE + (st.escaped ? C.PTS_ESCAPE : 0)
+        + Math.floor(st.repair) * C.PTS_REPAIR + st.traps * C.PTS_TRAP + st.corrupt * C.PTS_CORRUPT + (st.down || 0) * C.PTS_DOWN;
+      m.rs = { repair: Math.floor(st.repair), traps: st.traps, corrupt: st.corrupt, down: st.down || 0, disarm: st.disarm || 0 };
+      m.escaped = !!p.stats.escaped; m.fell = p.role === 'survivor' && !p.stats.escaped;
       m.pts += m.gain; m.kills += p.stats.kills; m.revives += p.stats.revives;
     }
     this.phase = 'roundEnd'; this.wait = C.ROUND_END;
-    this.all({ t: 'roundEnd', winner, reason, n: this.roundNo, of: this.cfg.rounds, table: this.table() });
+    this.all({ t: 'roundEnd', winner, reason, n: this.roundNo, of: this.cfg.rounds, wins: this.wins, stats: this.roundStats(), table: this.table() });
+  }
+  /** Per-team numbers for the round summary. */
+  roundStats() {
+    const g = this.game;
+    return { escaped: g.escaped, need: g.need, switches: g.mi.switches, of: g.sw.length, snares: g.mi.snares, kills: g.kills, downs: g.mi.downs, corrupts: g.mi.corrupts, time: Math.round(g.time) };
   }
   endMatch() {
     this.phase = 'results'; this.wait = C.RESULTS; this.game = null;
-    const table = this.table(), top = table[0];
-    this.all({ t: 'matchEnd', table, winners: table.filter((r) => r.pts === top.pts && r.kills === top.kills && r.revives === top.revives).map((r) => r.id) });
+    const table = this.table(), W = this.wins;
+    // The side with more round wins takes the match; a tie goes to whoever scored more.
+    const side = W.survivors > W.hunters ? 'survivors' : W.hunters > W.survivors ? 'hunters' : null;
+    const winners = side ? this.members.filter((m) => this.hunterIds.includes(m.id) === (side === 'hunters')).map((m) => m.id) : [table[0].id];
+    this.all({ t: 'matchEnd', table, wins: W, side, winners, hunters: this.hunterIds });
   }
   toLobby() {
     clearInterval(this.timer); this.timer = null;

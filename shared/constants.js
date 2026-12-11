@@ -64,13 +64,29 @@ export const C = {
   STONES: 3, STONE_DIST: 220, STONE_TIME: 0.45, PING_CD: 3, PING_LIFE: 5,
 
   // round
-  HEAD_START: 8, ROUND_TIME: 150, ROUND_TIME_BIG: 180,
+  HEAD_START: 8,
   INTRO: 4, ROUND_END: 7, RESULTS: 30,
-  OBJ_MIN: 0.4, OBJ_MAX: 0.8,
-  PTS_WIN: 3, PTS_KILL: 1, PTS_SURVIVE: 1, PTS_REVIVE: 1,
+  PTS_WIN: 3, PTS_KILL: 1, PTS_ESCAPE: 2, PTS_REVIVE: 1, PTS_REPAIR: 1, PTS_TRAP: 2, PTS_CORRUPT: 1, PTS_DOWN: 1,
+  // the exit gate
+  EXIT_R: 46, EXIT_TIME: 2.2, N_GATE: 170, GATE_NOISE_EVERY: 1.4, GATE_SEQ: 8, GATE_SEQ_KO: 3,
+  EXIT_SPAWN_MIN: 14 * TILE, HUNTER_SPAWN_MIN: 10 * TILE,
+  // power switches: survivors repair them together, the hunter corrupts them
+  SW_R: 40, N_REPAIR: 150, REPAIR_NOISE_EVERY: 1.3, REPAIR_TEAM: [0, 1, 1.7, 2.2],
+  SURGE_MIN: 3.5, SURGE_MAX: 6.5, SURGE_GREEN0: 0.55, SURGE_GREEN1: 0.9, SURGE_END: 1.2, SURGE_COST: 0.08, N_BANG: 280,
+  CORRUPT_TIME: 3, CORRUPT_TAKE: 0.5, FLARE_LIFE: 2,
+  // traps: lure the hunter into them
+  PICK_R: 30, SET_TIME: 1.2, SPRING_R: 18, SNARE_TIME: 4, MAX_TRAPS: 3, DISARM_TIME: 1.5, TRAP_SEE: 70, N_SNAP: 320,
+  KO_TIME: 15, ENRAGED_TIME: 20, ENRAGED_SPD: 1.15, BOOST_TIME: 15, BOOST_SPD: 1.1,
+  // the hunter's lockdown of the gate
+  LOCK_HOLD: 3, LOCK_TIME: 15,
+  // the director: the game leans against whoever is winning
+  THREAT_SPD: 0.04, ADRENALINE_REGEN: 0.25, STALL_TIME: 50, STALL_EVERY: 20,
 };
 
 export const COLORS = ['#5ec8ff', '#ffd166', '#7ee081', '#ff8fab', '#c79bff', '#ffa65c', '#5ee0c8', '#e8e8e8', '#b7d65a', '#f07cf0'];
+
+/** A player who is out of the round: eliminated or escaped through the gate. */
+export const gone = (p) => p.state === 'dead' || p.state === 'escaped';
 
 export const solid = (t) => t === T.WALL || t === T.TREE || t === T.OBST || t === T.HIDE;
 

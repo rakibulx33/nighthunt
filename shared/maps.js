@@ -256,5 +256,46 @@ export function generateMap(id, seed) {
       m.spawns.push({ tx: x, ty: y, x: (x + 0.5) * TILE, y: (y + 0.5) * TILE });
     }
   }
+  m.exits = pickExits(m, main, b.R);
+  Object.assign(m, (({ switches, crates }) => ({ switches, traps: crates }))(pickObjectives(m, main, b.R)));
   return m;
+}
+
+/** Open 3x3 floor patches (all reachable), for gates, switches and crates. */
+function openPatches(m, main) {
+  const out = [];
+  for (let y = 2; y < m.h - 2; y++) for (let x = 2; x < m.w - 2; x++) {
+    let ok = true;
+    for (let j = -1; j <= 1 && ok; j++) for (let i = -1; i <= 1; i++) {
+      if (!FLOORS.has(m.tiles[(y + j) * m.w + x + i]) || !main.has(x + i, y + j)) { ok = false; break; }
+    }
+    if (ok) out.push({ tx: x, ty: y, x: (x + 0.5) * TILE, y: (y + 0.5) * TILE });
+  }
+  return out;
+}
+/** Greedy farthest-point sampling: up to n spots, each at least minD tiles from every chosen spot and from `avoid`. */
+function spread(cands, n, minD, R, avoid = []) {
+  const far = (c, set) => (set.length ? Math.min(...set.map((o) => Math.hypot(o.tx - c.tx, o.ty - c.ty))) : Infinity);
+  const pool = cands.filter((c) => far(c, avoid) >= minD);
+  if (!pool.length) return [];
+  const out = [pool[Math.floor(R() * pool.length)]];
+  while (out.length < n) {
+    let best = null, bd = -1;
+    for (const c of pool) { const d = far(c, out); if (d > bd) { bd = d; best = c; } }
+    if (!best || bd < minD) break;
+    out.push(best);
+  }
+  return out;
+}
+function pickExits(m, main, R) {
+  const cands = openPatches(m, main);
+  if (!cands.length) { const s = m.spawns[0]; return [{ tx: s.tx, ty: s.ty, x: s.x, y: s.y }]; }
+  return spread(cands, 4, 8, R);
+}
+/** Power switches and trap crates: spread over the map, clear of the gate candidates and of each other. */
+function pickObjectives(m, main, R) {
+  const cands = openPatches(m, main);
+  const switches = spread(cands, 6, 9, R, m.exits.slice(0, 1));
+  const crates = spread(cands.filter((c) => !switches.includes(c)), 4, 7, R, switches);
+  return { switches, crates };
 }

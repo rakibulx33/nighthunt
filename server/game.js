@@ -1,7 +1,9 @@
-import { TILE, T, C, SURFACE, WEATHER, surfaceOf } from '../shared/constants.js';
+import { TILE, T, C, SURFACE, WEATHER, gone, surfaceOf } from '../shared/constants.js';
 import { angDiff, castRay, clamp, dist, freeNeighbor, hasLOS, stepMove, tileAtPx } from '../shared/util.js';
 import { generateMap } from '../shared/maps.js';
+import { diffOf } from '../shared/difficulty.js';
 import { botThink } from './bots.js';
+import { initMissions, tickMissions, surgeResult, holdTarget, missionSnapshot } from './missions.js';
 
 const r1 = (v) => Math.round(v * 10) / 10;
 const r2 = (v) => Math.round(v * 100) / 100;
@@ -10,38 +12,61 @@ const EMPTY = { mx: 0, my: 0, aim: 0, spr: 0, snk: 0, act: 0, ev: [] };
 /** One round. Pure simulation: no sockets and no timers, so it runs in Node and in the browser. */
 export class Game {
   /** players: [{id,name,color,role,bot}] */
-  constructor({ mapId, seed, weather, objective, roundTime, players }) {
+  constructor({ mapId, seed, weather, difficulty, roundTime, players }) {
     this.map = generateMap(mapId, seed);
     this.weatherId = weather; this.W = WEATHER[weather];
-    this.objective = objective; this.roundTime = roundTime;
+    this.diff = diffOf(difficulty); this.roundTime = roundTime || this.diff.time; this.head = this.diff.head;
     this.time = 0; this.tickNo = 0; this.kills = 0; this.over = null;
     this.prints = []; this.stones = []; this.doorT = new Map(); this.hideOcc = new Map(); this.feed = [];
     this.nextFlash = 6 + Math.random() * 6; this.flash = 0; this.mask = 0;
     this.players = new Map();
     const pool = this.map.spawns.slice().sort(() => Math.random() - 0.5);
     const base = pool.shift();
-    const far = pool.filter((s) => dist(s.x, s.y, base.x, base.y) > 10 * TILE);
-    const rest = far.concat(pool.filter((s) => !far.includes(s)));
+    // The gate is the candidate farthest from the hunter. Survivors start well away from it, and from each other.
+    const exit = this.map.exits.slice().sort((a, b) => dist(b.x, b.y, base.x, base.y) - dist(a.x, a.y, base.x, base.y))[0];
+    this.exit = { x: exit.x, y: exit.y, r: C.EXIT_R, open: false, noiseT: 0, lock: 0, locks: this.diff.locks };
+    const spread = this.spreadSpawns(pool, base, players.filter((d) => d.role !== 'hunter').length);
     let h = 0, n = 0;
     for (const d of players) {
       const hunter = d.role === 'hunter';
-      const s = hunter ? base : rest[n++ % rest.length];
+      const s = hunter ? base : spread[n++];
       this.players.set(d.id, {
         ...d, x: s.x + (hunter ? h++ * 6 : 0), y: s.y, aim: Math.random() * 6.28, state: 'alive',
         stam: 100, lock: false, delay: 0, moved: 0, hidden: false, hideIdx: -1, exposed: 0, concealed: false, stillT: 0,
-        bleed: 0, revive: 0, finish: 0, touched: 0, listen: false, frozen: hunter, light: hunter,
-        ammo: C.MAG, reserve: C.RESERVE, reload: 0, fireCd: 0, sensorCd: 0, sensorT: 0, searchCd: 0, hideCd: 0, stones: C.STONES, pingCd: 0,
+        bleed: 0, revive: 0, finish: 0, touched: 0, listen: false, frozen: hunter, light: hunter, escapeT: 0,
+        ammo: C.MAG, reserve: Math.max(0, this.diff.ammo - C.MAG), reload: 0, fireCd: 0, sensorCd: 0, sensorT: 0, searchCd: 0, hideCd: 0, stones: C.STONES, pingCd: 0,
         input: { ...EMPTY }, queue: [], credit: 0, ack: 0, stride: 0, printD: 0, loud: 0, dwell: 0,
-        noises: [], events: [], pings: [], flares: [], spec: 0, stats: { kills: 0, revives: 0, survived: false },
+        noises: [], events: [], pings: [], flares: [], spec: 0, stats: { kills: 0, revives: 0, escaped: false, repair: 0, traps: 0, corrupt: 0, disarm: 0 },
+        carry: 0, setT: 0, skill: null, snare: 0, ko: 0, holdT: 0, spdMult: 1, regenMult: 1,
       });
     }
     this.all = [...this.players.values()];
     this.hunters = this.all.filter((p) => p.role === 'hunter');
     this.survivors = this.all.filter((p) => p.role === 'survivor');
+    this.need = Math.min(2, Math.ceil(this.survivors.length / 2));
+    initMissions(this);
   }
 
+  /** Pick n start points: far from the gate and the hunter, each as far as possible from the ones already chosen. */
+  spreadSpawns(pool, base, n) {
+    const ok = (min) => pool.filter((p) => dist(p.x, p.y, this.exit.x, this.exit.y) >= min && dist(p.x, p.y, base.x, base.y) >= C.HUNTER_SPAWN_MIN);
+    let cand = ok(C.EXIT_SPAWN_MIN);
+    if (cand.length < n) cand = ok(C.EXIT_SPAWN_MIN * 0.6);
+    if (cand.length < n) cand = pool.slice().sort((a, b) => dist(b.x, b.y, this.exit.x, this.exit.y) - dist(a.x, a.y, this.exit.x, this.exit.y));
+    const out = [];
+    while (out.length < n) {
+      if (!cand.length) cand = pool.slice();
+      let best = cand[0], bd = -1;
+      for (const c of cand) {
+        const d = out.length ? Math.min(...out.map((o) => dist(o.x, o.y, c.x, c.y))) : dist(c.x, c.y, this.exit.x, this.exit.y);
+        if (d > bd) { bd = d; best = c; }
+      }
+      out.push(best); cand = cand.filter((c) => c !== best);
+    }
+    return out;
+  }
   get left() { return Math.max(0, this.roundTime - this.time); }
-  get headStart() { return Math.max(0, C.HEAD_START - this.time); }
+  get headStart() { return Math.max(0, this.head - this.time); }
   say(msg) { for (const p of this.all) p.events.push({ k: 'feed', msg }); }
   tell(list, ev) { for (const p of list) p.events.push(ev); }
 
@@ -59,7 +84,7 @@ export class Game {
   // ---------- perception ----------
   viewOf(p) {
     const v = this.W.vision;
-    if (p.role === 'hunter') return { aware: C.HUNTER_AWARE * v, cone: p.light ? C.CONE_RANGE * v : 0 };
+    if (p.role === 'hunter') return { aware: C.HUNTER_AWARE * v, cone: p.light ? C.CONE_RANGE * v * this.diff.hBeam : 0 };
     return { aware: (p.hidden ? C.HIDDEN_VIEW : C.SURV_VIEW) * v, cone: 0 };
   }
   inView(v, x, y) {
@@ -70,7 +95,7 @@ export class Game {
   }
   /** 0 = unseen, 1 = seen, 2 = only the flashlight is seen. The only source of what a client (or bot) learns. */
   sees(v, t) {
-    if (t === v || t.state === 'dead') return 0;
+    if (t === v || gone(t)) return 0;
     if (t.concealed && t.role !== v.role) return 0;
     if (v.role === 'hunter' && this.headStart > 0 && t.role !== 'hunter') return 0;
     if (this.inView(v, t.x, t.y)) return 1;
@@ -82,7 +107,7 @@ export class Game {
   noise(x, y, radius, kind, team, srcId) {
     const R = radius * this.W.noise * (this.mask > 0 ? 0.5 : 1);
     for (const p of this.all) {
-      if (p.role === team || p.id === srcId || p.state === 'dead') continue;
+      if (p.role === team || p.id === srcId || gone(p)) continue;
       const d = dist(x, y, p.x, p.y);
       if (d > R * (p.listen ? 1.4 : 1)) continue;
       const err = d * 0.22 * this.W.fuzz * (p.listen ? 0.5 : 1) * Math.random(), a = Math.random() * 6.28;
@@ -96,23 +121,26 @@ export class Game {
 
   // ---------- actions ----------
   onEvent(p, e) {
-    if (p.state === 'dead') { if (e === 'action') p.spec++; return; }
+    if (gone(p)) { if (e === 'action') p.spec++; return; }
     if (p.role === 'hunter') {
       if (e === 'light') p.light = !p.light;
       if (e === 'listen') p.listen = !p.listen;
       if (p.frozen) return;
       if (e === 'fire') this.fire(p);
       if (e === 'reload') this.startReload(p);
-      if (e === 'sensor' && p.sensorCd <= 0) { p.sensorCd = C.SENSOR_CD; p.sensorT = C.SENSOR_TIME; }
+      if (e === 'sensor' && p.sensorCd <= 0 && this.mi.threat >= 3) { p.sensorCd = C.SENSOR_CD; p.sensorT = C.SENSOR_TIME; }
       if (e === 'action') this.hunterAction(p);
       return;
     }
-    if (e === 'ping' && p.pingCd <= 0) {
+    if (typeof e === 'string' && e.startsWith('comm:') && p.pingCd <= 0) {
       p.pingCd = C.PING_CD;
-      for (const q of this.survivors) q.pings.push({ x: Math.round(p.x), y: Math.round(p.y), id: p.id, t: this.time, d: p.state === 'downed' ? 1 : 0 });
+      const kind = clamp(parseInt(e.slice(5), 10) || 0, 0, 3);
+      for (const q of this.survivors) q.pings.push({ x: Math.round(p.x), y: Math.round(p.y), id: p.id, t: this.time, d: kind });
     }
     if (p.state !== 'alive') return;
-    if (e === 'action') this.toggleHide(p);
+    if (e === 'action') { if (!holdTarget(this, p)) this.toggleHide(p); }
+    if (e === 'trap' && p.carry && !p.hidden && !p.setT) p.setT = C.SET_TIME;
+    if (e === 'skill' && p.skill) { const t = p.skill.t; surgeResult(this, p, p.repairing, t >= C.SURGE_GREEN0 && t <= C.SURGE_GREEN1); }
     if (e === 'throw' && p.stones > 0 && !p.hidden) {
       p.stones--;
       const d = Math.max(0, castRay(this.map, p.x, p.y, p.aim, C.STONE_DIST, true) - 4);
@@ -152,8 +180,8 @@ export class Game {
     p.events.push({ k: 'found' }); if (by) by.events.push({ k: 'found' });
   }
   hunterAction(p) {
-    if (p.searchCd > 0) return;
-    const near = this.survivors.filter((s) => s.state !== 'dead' && dist(s.x, s.y, p.x, p.y) <= C.SEARCH_REACH && (s.hidden || hasLOS(this.map, p.x, p.y, s.x, s.y)))
+    if (p.searchCd > 0 || holdTarget(this, p)) return;
+    const near = this.survivors.filter((s) => !gone(s) && dist(s.x, s.y, p.x, p.y) <= C.SEARCH_REACH && (s.hidden || hasLOS(this.map, p.x, p.y, s.x, s.y)))
       .sort((a, b) => dist(a.x, a.y, p.x, p.y) - dist(b.x, b.y, p.x, p.y));
     if (near.some((s) => s.state === 'downed')) return; // holding the button finishes them
     p.searchCd = C.SEARCH_CD;
@@ -163,7 +191,7 @@ export class Game {
     const hid = near.find((s) => s.concealed);
     if (hid) this.expose(hid, p); else p.events.push({ k: 'nothing' });
   }
-  startReload(p) { if (!p.reload && p.ammo < C.MAG && p.reserve > 0) { p.reload = C.RELOAD; p.events.push({ k: 'reload' }); } }
+  startReload(p) { if (!p.reload && p.ammo < C.MAG && p.reserve > 0) { p.reload = C.RELOAD * (this.mi.threat >= 2 ? 0.7 : 1); p.events.push({ k: 'reload' }); } }
   fire(p) {
     if (p.fireCd > 0 || p.reload > 0) return;
     if (p.ammo <= 0) { if (p.reserve > 0) this.startReload(p); else { p.events.push({ k: 'empty' }); p.fireCd = 0.3; } return; }
@@ -186,6 +214,7 @@ export class Game {
     this.leaveHide(s);
     s.state = 'downed'; s.bleed = C.BLEED; s.revive = 0; s.finish = 0; s.exposed = C.EXPOSED_TIME; s.concealed = false; s.lastHit = by.id; s.leaveBe = undefined;
     s.events.push({ k: 'hurt' });
+    this.mi.downs++; by.stats.down = (by.stats.down || 0) + 1; s.setT = 0; s.skill = null;
     this.say(`${s.name} is down!`);
   }
   kill(s) {
@@ -215,30 +244,57 @@ export class Game {
       }
       p.loud = Math.max(0, p.loud - 320 * dt);
       p.touched = Math.max(0, p.touched - dt);
-      p.frozen = p.role === 'hunter' && this.headStart > 0;
-      if (p.state === 'dead') { for (const q of p.queue) { p.ack = q.s; for (const e of q.ev) this.onEvent(p, e); } p.queue.length = 0; continue; }
+      p.frozen = p.role === 'hunter' && (this.headStart > 0 || p.snare > 0 || p.ko > 0);
+      if (gone(p)) { for (const q of p.queue) { p.ack = q.s; for (const e of q.ev) this.onEvent(p, e); } p.queue.length = 0; continue; }
       const x0 = p.x, y0 = p.y;
       if (p.bot) this.step(p, botThink(this, p, dt), dt);
       else {
         // One input per tick; unused ticks are banked, so a laggy client can catch up but never move faster.
         p.credit = Math.min(8, p.credit + 1);
-        while (p.queue.length && p.credit > 0 && p.state !== 'dead') { p.credit--; const q = p.queue.shift(); p.ack = q.s; this.step(p, q, dt); }
+        while (p.queue.length && p.credit > 0 && !gone(p)) { p.credit--; const q = p.queue.shift(); p.ack = q.s; this.step(p, q, dt); }
       }
       p.stillT = dist(x0, y0, p.x, p.y) > 0.3 ? 0 : p.stillT + dt;
     }
     this.doors(dt);
     this.stealth(dt);
     this.touch(dt);
+    tickMissions(this, dt);
+    this.gate(dt);
     for (const s of this.stones) { s.t -= dt; if (s.t <= 0) this.noise(s.x, s.y, C.N_STONE, 'stone', 'survivor', -1); }
     this.stones = this.stones.filter((s) => s.t > 0);
     const life = this.W.printLife;
-    if (this.tickNo % 15 === 0) this.prints = this.prints.filter((f) => this.time - f.t < life);
-    if (this.kills >= this.objective) this.finishRound('hunters', `Objective complete: ${this.kills} of ${this.objective} eliminated`);
-    else if (this.time >= this.roundTime) this.finishRound('survivors', `Time is up: only ${this.kills} of ${this.objective} eliminated`);
+    if (this.tickNo % 15 === 0) this.prints = this.prints.filter((f) => this.time - f.t < life * 1.5);
+    // Escapes decide the round: `need` survivors out wins it; once too few are left inside to reach that, the hunter has won.
+    const inside = this.inside;
+    if (this.escaped >= this.need) this.finishRound('survivors', `${this.escaped} escaped through the gate`);
+    else if (this.escaped + inside < this.need) this.finishRound('hunters', `Too few survivors are left to reach the gate`);
+    else if (this.time >= this.roundTime) this.finishRound('hunters', `Time is up. The dark kept ${inside} survivor${inside === 1 ? '' : 's'}`);
   }
+  /** Survivors still in the round: standing or downed. */
+  get inside() { return this.survivors.filter((s) => s.state === 'alive' || s.state === 'downed').length; }
+  get escaped() { return this.survivors.filter((s) => s.state === 'escaped').length; }
   finishRound(winner, reason) {
-    for (const s of this.survivors) s.stats.survived = s.state === 'alive';
+    for (const s of this.survivors) s.stats.escaped = s.state === 'escaped';
     this.over = { winner, reason };
+  }
+
+  /** The exit gate: opens with a siren, then anyone standing in the light long enough gets out. */
+  gate(dt) {
+    const e = this.exit;
+    let near = false;
+    for (const s of this.survivors) {
+      const inZone = e.open && s.state === 'alive' && !s.hidden && dist(s.x, s.y, e.x, e.y) <= e.r;
+      if (inZone) near = true;
+      s.escapeT = inZone ? s.escapeT + dt : Math.max(0, s.escapeT - dt * 1.5);
+      if (s.escapeT >= C.EXIT_TIME) {
+        s.state = 'escaped'; s.escapeT = 0; s.stats.escaped = true; s.concealed = false; s.dwell = 0;
+        s.events.push({ k: 'escaped' });
+        this.tell(this.all.filter((q) => q !== s), { k: 'out', id: s.id });
+        this.say(`${s.name} escaped!`);
+      }
+    }
+    e.noiseT = near ? e.noiseT - dt : 0;
+    if (near && e.noiseT <= 0) { e.noiseT = C.GATE_NOISE_EVERY; this.noise(e.x, e.y, C.N_GATE, 'gate', 'survivor', -1); }
   }
 
   step(p, input, dt) {
@@ -276,7 +332,7 @@ export class Game {
     for (const d of this.map.doorList) {
       const cx = (d.x + 0.5) * TILE, cy = (d.y + 0.5) * TILE;
       let who = null;
-      for (const p of this.all) if (p.state !== 'dead' && Math.abs(p.x - cx) < 30 && Math.abs(p.y - cy) < 30 && !p.frozen) { who = p; break; }
+      for (const p of this.all) if (!gone(p) && Math.abs(p.x - cx) < 30 && Math.abs(p.y - cy) < 30 && !p.frozen) { who = p; break; }
       if (who) {
         if (!this.map.open[d.i]) {
           const quiet = who.role === 'hunter' ? who.listen : who.input.snk;
@@ -336,8 +392,8 @@ export class Game {
     const self = this.players.get(id);
     if (!self) return null;
     let v = self;
-    if (self.state === 'dead') {
-      const list = this.survivors.filter((s) => s.state !== 'dead');
+    if (gone(self)) {
+      const list = this.survivors.filter((s) => !gone(s));
       if (list.length) v = list[self.spec % list.length];
     }
     const e = [];
@@ -346,32 +402,35 @@ export class Game {
       if (!s) continue;
       e.push({
         i: t.id, x: r1(t.x), y: r1(t.y), a: r2(t.aim),
-        f: (t.light ? 1 : 0) | (t.state === 'downed' ? 2 : 0) | (s === 2 ? 4 : 0) | (t.concealed ? 8 : 0) | (t.moved > 0 && t.stillT < 0.1 ? 16 : 0),
+        f: (t.light ? 1 : 0) | (t.state === 'downed' ? 2 : 0) | (s === 2 ? 4 : 0) | (t.concealed ? 8 : 0) | (t.moved > 0 && t.stillT < 0.1 ? 16 : 0) | (t.snare > 0 ? 32 : 0) | (t.ko > 0 ? 64 : 0) | (t.repairing ? 128 : 0) | (t.carry ? 256 : 0),
         ...(t.state === 'downed' ? { b: r1(t.bleed), rv: r2(t.revive), fn: r2(t.finish) } : null),
       });
     }
     const me = {
-      i: v.id, x: r2(v.x), y: r2(v.y), a: r2(v.aim), st: v.state, stam: r2(v.stam), lock: v.lock, delay: r2(v.delay), hid: v.hidden, con: v.concealed,
+      i: v.id, x: r2(v.x), y: r2(v.y), a: r2(v.aim), st: v.state, esc: r2(v.escapeT / C.EXIT_TIME), stam: r2(v.stam), lock: v.lock, delay: r2(v.delay), hid: v.hidden, con: v.concealed,
       exp: r1(v.exposed), fr: v.frozen, loud: Math.round(v.loud), tp: v.touched > 0 ? r2(v.touchProg) : 0, dw: r2(v.dwell / C.DWELL_TIME),
+      rp: v.repairing ? 1 : 0, sp: r2(v.spdMult), rg: r2(v.regenMult), sn: v.snare > 0 ? r1(v.snare) : 0, ko: v.ko > 0 ? r1(v.ko) : 0,
     };
     if (v.state === 'downed') Object.assign(me, { bleed: r1(v.bleed), rv: r2(v.revive) });
-    if (v.role === 'hunter') Object.assign(me, { am: v.ammo, rs: v.reserve, rl: r1(v.reload), sc: r1(v.sensorCd), li: v.listen, lt: v.light });
-    else Object.assign(me, { stn: v.stones, nh: !!(v.state === 'alive' && !v.hidden && this.nearestHide(v)) });
+    if (v.role === 'hunter') Object.assign(me, { am: v.ammo, rs: v.reserve, rl: r1(v.reload), sc: this.mi.threat >= 3 ? r1(v.sensorCd) : -1, li: v.listen, lt: v.light });
+    else Object.assign(me, { cy: v.carry, st2: v.setT > 0 ? r2(1 - v.setT / C.SET_TIME) : 0, sk: v.skill ? r2(v.skill.t) : -1, stn: v.stones, nh: !!(v.state === 'alive' && !v.hidden && this.nearestHide(v)) });
     const out = {
       t: 's', T: this.tickNo, k: self.ack, tm: r1(this.left), hs: r1(this.headStart), kl: this.kills, me, e,
       od: this.map.doorList.filter((d) => this.map.open[d.i]).map((d) => d.i),
-      st: this.all.map((p) => (p.state === 'alive' ? 0 : p.state === 'downed' ? 1 : 2)),
+      st: this.all.map((p) => (p.state === 'alive' ? 0 : p.state === 'downed' ? 1 : p.state === 'escaped' ? 3 : 2)),
+      ec: this.escaped,
     };
+    missionSnapshot(this, v, out);
     if (v !== self) out.spec = v.id;
-    if (self.state === 'dead') out.dead = 1;
+    if (gone(self)) { out.dead = 1; if (self.state === 'escaped') out.esc = 1; }
     if (this.flash > 0) out.lf = r2(this.flash);
     if (v.noises.length) out.n = v.noises.map(({ x, y, k, v: vol }) => ({ x, y, k, v: vol }));
     if (self.events.length) out.ev = self.events.splice(0);
     if (v.role === 'hunter') {
       out.fp = [];
-      for (const f of this.prints) if (this.inView(v, f.x, f.y)) out.fp.push([f.x, f.y, f.a, r2(1 - (this.time - f.t) / this.W.printLife), f.b]);
+      for (const f of this.prints) if (this.inView(v, f.x, f.y)) out.fp.push([f.x, f.y, f.a, r2(1 - (this.time - f.t) / (this.W.printLife * (this.mi.threat >= 2 ? 1.5 : 1))), f.b]);
       if (v.sensorT > 0) {
-        out.bl = this.survivors.filter((s) => s.state !== 'dead' && s.stillT < 0.4 && dist(s.x, s.y, v.x, v.y) < C.SENSOR_RANGE)
+        out.bl = this.survivors.filter((s) => !gone(s) && s.stillT < 0.4 && dist(s.x, s.y, v.x, v.y) < C.SENSOR_RANGE)
           .map((s) => [Math.round(s.x + Math.random() * 24 - 12), Math.round(s.y + Math.random() * 24 - 12)]);
       }
     } else {

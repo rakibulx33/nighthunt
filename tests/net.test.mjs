@@ -26,13 +26,14 @@ test('two players: create, join, ready, play, disconnect, reconnect, finish the 
     const r = await a.wait((m) => m.t === 'room' && m.players.length === 2);
     assert.equal(r.players[1].name, 'Bobscript');
     a.send({ t: 'start' }); assert.match((await a.wait((m) => m.t === 'err')).msg, /at least 3/);
-    a.send({ t: 'addBot' }); a.send({ t: 'addBot' }); a.send({ t: 'config', rounds: 1, map: 'house' });
+    a.send({ t: 'addBot' }); a.send({ t: 'addBot' }); a.send({ t: 'config', rounds: 1, map: 'house', diff: 'hard' });
     await a.wait((m) => m.t === 'room' && m.players.length === 4 && m.cfg.rounds === 1);
     a.send({ t: 'start' }); await a.wait((m) => m.t === 'err' && /ready/.test(m.msg));
     b.send({ t: 'addBot' }); // not the host: ignored
     b.send({ t: 'ready', v: true }); await a.wait((m) => m.t === 'room' && m.players[1]?.ready);
     a.send({ t: 'start' });
     const ra = await a.wait((m) => m.t === 'round'); assert.equal(ra.mapId, 'house'); assert.equal(ra.players.length, 4);
+    assert.ok(ra.switches.length >= 2 && ra.diff.id === 'hard' && ra.need >= 1 && ra.exit.x > 0, 'the objectives are known from the first second');
     await b.wait((m) => m.t === 'round');
     const s0 = await b.wait((m) => m.t === 's');
     for (let i = 1; i <= 20; i++) b.send({ t: 'i', s: i, x: 1, y: 0.2, a: 0, f: 0, e: [] });
@@ -46,7 +47,7 @@ test('two players: create, join, ready, play, disconnect, reconnect, finish the 
     await b2.wait((m) => m.t === 'round'); await b2.wait((m) => m.t === 's');
     const c = client(s.port); await c.ready; c.send({ t: 'join', code: ja.code, name: 'Late' });
     assert.match((await c.wait((m) => m.t === 'err')).msg, /already started/);
-    s.rooms.rooms.get(ja.code).game.time = 149; // skip to the end
+    { const g = s.rooms.rooms.get(ja.code).game; g.time = g.roundTime - 1; } // skip to the end
     const e = await a.wait((m) => m.t === 'roundEnd'); assert.ok(['hunters', 'survivors'].includes(e.winner)); assert.equal(e.table.length, 4);
     const me = await a.wait((m) => m.t === 'matchEnd', 12000); assert.ok(me.winners.length >= 1);
     a.send({ t: 'lobby' }); await a.wait((m, i) => m.t === 'room' && m.phase === 'lobby');

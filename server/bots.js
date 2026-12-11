@@ -1,6 +1,7 @@
 import { TILE, T, C } from '../shared/constants.js';
 import { angDiff, collides, dist, hasLOS, tileAt } from '../shared/util.js';
 import { findPath } from '../shared/path.js';
+import { holdTarget } from './missions.js';
 
 // Bots learn only what game.sees() and their noise queue tell them, the same as a human client.
 
@@ -18,6 +19,8 @@ function go(g, p, ai, out, goal, dt, reach = 14) {
   if (dist(p.x, p.y, goal.x, goal.y) <= reach) { ai.path = null; return true; }
   ai.repath -= dt;
   if (!ai.path || !ai.goal || dist(ai.goal.x, ai.goal.y, goal.x, goal.y) > 24 || ai.repath <= 0) {
+    if (g.pathTick === g.tickNo) return false; // one path search per tick keeps frames even
+    g.pathTick = g.tickNo;
     ai.goal = { x: goal.x, y: goal.y }; ai.repath = rand(1.2, 2);
     ai.path = findPath(g.map, p.x, p.y, goal.x, goal.y);
     if (!ai.path) { ai.fail = true; return false; }
@@ -59,26 +62,45 @@ export function botThink(g, p, dt) {
 function downed(g, p, ai, out, dt) {
   const f = g.survivors.find((s) => s !== p && s.state === 'alive' && dist(s.x, s.y, p.x, p.y) < 260);
   if (f) go(g, p, ai, out, f, dt, 26);
-  if (Math.random() < 0.2 * dt) out.ev.push('ping');
+  if (Math.random() < 0.2 * dt) out.ev.push('comm:1');
   return out;
 }
 
 function hunter(g, p, ai, out, dt) {
   if (p.frozen) return out;
+  const skill = g.diff.skill;
   let target = null, td = Infinity, fallen = null;
   for (const s of g.survivors) {
     if (g.sees(p, s) !== 1) continue;
     const d = dist(p.x, p.y, s.x, s.y);
     if (s.state === 'downed') { if (s.leaveBe === undefined) s.leaveBe = Math.random() < 0.35; if (!s.leaveBe && (!fallen || d < dist(p.x, p.y, fallen.x, fallen.y))) fallen = s; } else if (d < td) { td = d; target = s; }
   }
-  if (p.heard && p.heard.t > ai.heardT) { ai.heardT = p.heard.t; if (!target) { ai.hunt = { x: p.heard.x, y: p.heard.y }; ai.huntT = 7; ai.look = 0; } }
+  // Missions: sabotage a switch, seal the gate, pull up traps.
+  const ht = !target && !fallen ? holdTarget(g, p) : null;
+  if (ht && (ht.kind !== 'trap' || ai.safe === ht.t)) { out.act = 1; out.aim = turn(p, Math.atan2((ht.w || ht.t || g.exit).y - p.y, (ht.w || ht.t || g.exit).x - p.x), 6 * dt); return out; }
+  if (!target && !fallen) {
+    const vis = g.traps.find((t) => dist(p.x, p.y, t.x, t.y) <= C.TRAP_SEE && hasLOS(g.map, p.x, p.y, t.x, t.y));
+    if (vis) {
+      if (ai.tSeen !== vis.id) { ai.tSeen = vis.id; ai.tPlan = Math.random() < Math.min(0.9, 0.45 * skill); }
+      if (ai.tPlan) {
+        const a = Math.atan2(p.y - vis.y, p.x - vis.x), at = { x: vis.x + Math.cos(a) * 28, y: vis.y + Math.sin(a) * 28 };
+        if (dist(p.x, p.y, at.x, at.y) < 12) ai.safe = vis; else { go(g, p, ai, out, at, dt, 10); out.aim = turn(p, Math.atan2(out.my, out.mx), 6 * dt); return out; }
+      }
+    }
+    if (g.mi.stage === 'escape' && g.exit.locks > 0 && g.exit.lock <= 0 && g.survivors.some((s) => s.state === 'alive' && dist(s.x, s.y, g.exit.x, g.exit.y) < 240)) {
+      if (go(g, p, ai, out, g.exit, dt, g.exit.r + 8)) { out.act = 1; out.mx = out.my = 0; }
+      out.aim = turn(p, Math.atan2(g.exit.y - p.y, g.exit.x - p.x), 5 * dt);
+      return out;
+    }
+  }
+  if (p.heard && p.heard.t > ai.heardT) { ai.heardT = p.heard.t; const ignore = p.heard.k === 'machine' && Math.random() > 0.3 * skill; if (!target && !ignore) { ai.hunt = { x: p.heard.x, y: p.heard.y }; ai.huntT = 7; ai.look = 0; } }
   let want = out.aim;
   if (target) {
     ai.seenT += dt; ai.hunt = { x: target.x, y: target.y }; ai.huntT = 6; ai.look = 0;
     want = Math.atan2(target.y - p.y, target.x - p.x);
     if (td > 26) go(g, p, ai, out, target, dt, 22); else if (p.searchCd <= 0) out.ev.push('action');
-    if (ai.seenT > 0.55 && td < 300 && p.ammo > 0 && angDiff(want, p.aim) < 0.1 && Math.random() < 1.6 * dt) {
-      out.ev.push('fire');
+    if (ai.seenT > 0.55 / skill && td < 300 && p.ammo > 0 && angDiff(want, p.aim) < 0.1 && Math.random() < 1.6 * skill * dt) {
+      out.ev.push('fire'); ai.fired = true;
       want += rand(-0.12, 0.12);
     }
   } else {
@@ -88,7 +110,7 @@ function hunter(g, p, ai, out, dt) {
       want = Math.atan2(fallen.y - p.y, fallen.x - p.x);
     } else {
       if (p.ammo < C.MAG && p.reserve > 0 && !p.reload) out.ev.push('reload');
-      if (p.sensorCd <= 0 && Math.random() < 0.15 * dt) out.ev.push('sensor');
+      if (g.mi.threat >= 3 && p.sensorCd <= 0 && Math.random() < 0.15 * dt) out.ev.push('sensor');
       if (p.sensorT > 0) {
         const b = g.survivors.find((s) => s.state === 'alive' && s.stillT < 0.4 && dist(s.x, s.y, p.x, p.y) < C.SENSOR_RANGE);
         if (b) { ai.hunt = { x: b.x, y: b.y }; ai.huntT = 5; }
@@ -111,7 +133,13 @@ function hunter(g, p, ai, out, dt) {
           if (near.length && Math.random() < 0.75) { ai.spot = pick(near); ai.lastCheck = ai.spot; } else { ai.look = rand(0.6, 1.4); ai.dir = Math.random() < 0.5 ? 1 : -1; }
         }
       } else {
-        if (!ai.spot) ai.spot = Math.random() < 0.6 ? pick(cover(g, pick(g.map.spawns), 220).concat(g.map.spawns)) : pick(g.map.spawns);
+        if (!ai.spot) {
+          const live = g.sw.filter((w) => !w.done);
+          const r = Math.random();
+          if (g.mi.stage === 'escape' && r < 0.5) ai.spot = { x: g.exit.x, y: g.exit.y, guard: true };
+          else if (g.mi.stage === 'power' && live.length && r < 0.55) { const w = live.find((x) => x.hot > 0) || pick(live); ai.spot = { x: w.x, y: w.y - 24, sw: true }; }
+          else ai.spot = Math.random() < 0.6 ? pick(cover(g, pick(g.map.spawns), 220).concat(g.map.spawns)) : pick(g.map.spawns);
+        }
         if (go(g, p, ai, out, ai.spot, dt, ai.spot.hide ? 34 : 18) || ai.fail) {
           ai.trySearch = !ai.fail && ai.spot.hide; ai.fail = false; ai.spot = null; ai.look = rand(0.4, 1.1); ai.dir = Math.random() < 0.5 ? 1 : -1;
         }
@@ -120,6 +148,7 @@ function hunter(g, p, ai, out, dt) {
     }
   }
   out.aim = turn(p, want, 4.2 * dt);
+  if (ai.fired) { ai.fired = false; out.aim += rand(-0.2, 0.2) / skill; } // the shot goes where the muzzle was, not where he meant
   return out;
 }
 
@@ -143,10 +172,16 @@ function survivor(g, p, ai, out, dt) {
   const lit = foe && angDiff(Math.atan2(p.y - foe.y, p.x - foe.x), foe.aim) < C.CONE_HALF * 1.15;
   const spotted = foe && !p.concealed && (p.exposed > 0 || fd < 130 || (lit && fd < 330));
 
+  // Once the gate is open and this bot's nerve has come, it heads for the light (sneaking while a hunter is known to be near).
+  const stage = g.mi.stage;
+  if (ai.goAt === undefined) ai.goAt = rand(0, 4);
+  const bold = g.exit.open && g.mi.stage === 'escape' && g.time - g.mi.escapeAt >= ai.goAt;
   const pal = ai.danger <= 0 && g.survivors.find((s) => s.state === 'downed' && dist(s.x, s.y, p.x, p.y) < 450 && s.bleed > 3);
   if (!pal && (p.hidden || (p.concealed && !spotted))) {
     ai.flee = null;
     ai.wait -= dt;
+    if (bold && ai.danger <= 0) ai.wait = 0;
+    if (ai.danger <= 0 && ai.wait > 4) ai.wait = 4;
     if (!p.hidden && foe && fd < 60 && p.dwell > 0.5) ai.wait = 0; // about to be found
     else if (ai.danger > 0 || ai.wait > 0) {
       if (foe && fd < 260 && fd > 110 && p.stones > 0 && !p.hidden && Math.random() < 0.12 * dt) { out.aim = Math.atan2(p.y - foe.y, p.x - foe.x) + rand(-1, 1); out.ev.push('throw'); }
@@ -183,6 +218,18 @@ function survivor(g, p, ai, out, dt) {
     ai.spot = null;
     return face(p, out);
   }
+  if (bold && !p.hidden) {
+    go(g, p, ai, out, g.exit, dt, g.exit.r * 0.35);
+    if (ai.fail) { ai.fail = false; ai.goAt = g.time + 3; }
+    out.spr = foe && fd < 260 && p.stam > 25 ? 1 : 0;
+    out.snk = !out.spr && ai.danger > 0 && !(foe && fd < 160) ? 1 : 0;
+    return face(p, out);
+  }
+  if (p.setT > 0) { out.mx = out.my = 0; return out; }
+  if (stage === 'power' && ai.danger <= 0 && !p.hidden) {
+    const r = missionStep(g, p, ai, out, dt);
+    if (r) return r;
+  }
   if (!ai.spot) {
     const here = cover(g, p, 420).filter((c) => (!c.h || !g.hideOcc.has(c.h.i)) && (ai.danger <= 0 || dist(c.x, c.y, ai.dx, ai.dy) > 140) && c !== ai.lastSpot);
     ai.spot = here.length ? pick(here) : pick(g.map.spawns); ai.wait = rand(14, 35);
@@ -198,3 +245,37 @@ function survivor(g, p, ai, out, dt) {
   return face(p, out);
 }
 function face(p, out) { if (out.mx || out.my) out.aim = Math.atan2(out.my, out.mx); return out; }
+
+/** Survivor bots: fetch a trap crate (one bot per team), repair switches together, hit the surge check. */
+function missionStep(g, p, ai, out, dt) {
+  const mates = g.survivors, trapper = mates[mates.length - 1] === p;
+  if (p.carry && ai.sw && dist(p.x, p.y, ai.sw.x, ai.sw.y) < 110 && !p.setT) { out.ev.push('trap'); return out; }
+  if (trapper && !p.carry && g.time > 10) {
+    const c = g.crates.filter((q) => !q.taken).sort((a, b) => dist(a.x, a.y, p.x, p.y) - dist(b.x, b.y, p.x, p.y))[0];
+    if (c) { go(g, p, ai, out, c, dt, 16); if (ai.fail) ai.fail = false; return face(p, out); }
+  }
+  const open = g.sw.filter((w) => !w.done);
+  if (!open.length) return null;
+  if (!ai.sw || ai.sw.done) {
+    let best = null, bs = Infinity;
+    for (const w of open) {
+      const crew = g.survivors.filter((q) => q !== p && q.repairing === w).length;
+      const sc = dist(p.x, p.y, w.x, w.y) - (crew >= 1 && crew < 3 ? 260 : 0) + (crew >= 3 ? 500 : 0) - w.p * 180 + Math.random() * 120;
+      if (sc < bs) { bs = sc; best = w; }
+    }
+    ai.sw = best; ai.path = null;
+  }
+  const w = ai.sw;
+  if (dist(p.x, p.y, w.x, w.y) <= 24) {
+    out.act = 1; out.mx = out.my = 0;
+    if (p.skill) {
+      if (ai.hitAt === undefined) ai.hitAt = Math.random() < 0.85 ? rand(C.SURGE_GREEN0 + 0.04, C.SURGE_GREEN1 - 0.06) : rand(1.0, 1.15);
+      if (p.skill.t >= ai.hitAt) { out.ev.push('skill'); ai.hitAt = undefined; }
+    } else ai.hitAt = undefined;
+    return out;
+  }
+  go(g, p, ai, out, w, dt, 20);
+  if (ai.fail) { ai.fail = false; ai.sw = null; }
+  out.snk = ai.danger > 0 ? 1 : 0;
+  return face(p, out);
+}

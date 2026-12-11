@@ -109,6 +109,7 @@ export function stepMove(m, p, input, dt) {
     else if (input.snk) speed = C.SPD_SNEAK;
     else if (input.spr && !p.lock && p.stam > 0) { speed = C.SPD_SPRINT; sprinting = true; } else speed = C.SPD_WALK;
     if (tileAtPx(m, p.x, p.y) === T.BUSH) speed *= C.BUSH_SLOW;
+    speed *= p.spdMult || 1; // difficulty, perks, boosts: sent to the client so prediction matches
   }
   if (sprinting) {
     p.stam = Math.max(0, p.stam - C.STAM_DRAIN * dt);
@@ -116,7 +117,7 @@ export function stepMove(m, p, input, dt) {
     if (p.stam === 0) p.lock = true;
   } else {
     p.delay = Math.max(0, (p.delay || 0) - dt);
-    if (p.delay === 0) p.stam = Math.min(100, p.stam + C.STAM_REGEN * dt);
+    if (p.delay === 0) p.stam = Math.min(100, p.stam + C.STAM_REGEN * (p.regenMult || 1) * dt);
     if (p.lock && p.stam >= C.STAM_UNLOCK) p.lock = false;
   }
   p.sprinting = sprinting;

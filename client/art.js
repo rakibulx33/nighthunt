@@ -33,7 +33,7 @@ export function paintMap(m) {
   };
   for (let y = 0; y < m.h; y++) for (let x = 0; x < m.w; x++) {
     const px = x * S, py = y * S, k = under(x, y);
-    g.fillStyle = shade(P[k], 0.92 + R() * 0.14); g.fillRect(px, py, S, S);
+    g.fillStyle = shade(P[k], 0.965 + R() * 0.07); g.fillRect(px, py, S, S);
     if (k === 'grass') {
       g.lineWidth = 1;
       for (let i = 0; i < 7; i++) { g.strokeStyle = shade(P.grass, 0.75 + R() * 0.75); const a = px + R() * S, b = py + R() * S; g.beginPath(); g.moveTo(a, b); g.lineTo(a + R() * 4 - 2, b - 3 - R() * 4); g.stroke(); }
@@ -65,7 +65,7 @@ export function paintMap(m) {
       g.fillStyle = P.wallTop; g.fillRect(px, py, S, S);
       g.fillStyle = 'rgba(255,255,255,.05)'; g.fillRect(px, py, S, 2);
       if (face) {
-        g.fillStyle = shade(P.wall, 0.85 + R() * 0.2); g.fillRect(px, py + 14, S, 18);
+        g.fillStyle = shade(P.wall, 0.5 + R() * 0.12); g.fillRect(px, py + 14, S, 18);
         g.fillStyle = 'rgba(0,0,0,.28)'; for (let i = 0; i < 3; i++) { g.fillRect(px, py + 19 + i * 6, S, 1); g.fillRect(px + ((i % 2) * 8 + 8), py + 14 + i * 6, 1, 6); g.fillRect(px + ((i % 2) * 8 + 24) % S, py + 14 + i * 6, 1, 6); }
         if (!solid(below)) { const s = g.createLinearGradient(0, py + S, 0, py + S + 12); s.addColorStop(0, 'rgba(0,0,0,.55)'); s.addColorStop(1, 'rgba(0,0,0,0)'); g.fillStyle = s; g.fillRect(px, py + S, S, 12); }
       }
@@ -109,33 +109,90 @@ export function paintMap(m) {
       for (let i = 0; i < 14; i++) { const a = px + 3 + R() * 26, b = py + 3 + R() * 26; g.fillStyle = `rgba(190,225,235,${0.35 + R() * 0.5})`; g.beginPath(); g.moveTo(a, b); g.lineTo(a + R() * 6 - 2, b + R() * 4); g.lineTo(a + R() * 3, b + R() * 6); g.fill(); }
     }
   }
+  limbo(base, top, m, R);
   return { base, top };
 }
 
-/** Top-down person, facing +x before rotation. */
+// ---------- the Limbo look ----------
+// One black-and-white world: floors become a mist of greys, solid things become near-black silhouettes with a thin rim of light.
+const LUT = (() => {
+  const t = new Uint8ClampedArray(256);
+  for (let i = 0; i < 256; i++) { const l = i / 255; t[i] = 255 * (l < 0.18 ? (l * l / 0.18) * 0.55 : Math.min(0.9, 0.1 + Math.pow((l - 0.18) / 0.3, 0.65) * 0.6)); }
+  return t;
+})();
+function grey(c) {
+  const g = c.getContext('2d'), w = c.width, h = c.height;
+  for (let y0 = 0; y0 < h; y0 += 256) { // in strips, to keep memory use small
+    const sh = Math.min(256, h - y0), im = g.getImageData(0, y0, w, sh), d = im.data;
+    for (let i = 0; i < d.length; i += 4) {
+      if (!d[i + 3]) continue;
+      const o = LUT[(d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11) | 0];
+      d[i] = Math.min(255, o * 1.04); d[i + 1] = o; d[i + 2] = o * 0.93;
+    }
+    g.putImageData(im, 0, y0);
+  }
+}
+function limbo(base, top, m, R) {
+  grey(base); grey(top);
+  const g = base.getContext('2d'), S = TILE, solidAt = (x, y) => { const t = tileAt(m, x, y); return t === T.WALL || t === T.TREE || t === T.OBST || t === T.HIDE; };
+  // Drifting mist over the ground: big soft pale and dark patches, so no two areas look alike.
+  for (let i = 0; i < m.w * m.h / 40; i++) {
+    const x = R() * base.width, y = R() * base.height, r = 50 + R() * 130, q = g.createRadialGradient(x, y, 0, x, y, r), pale = R() < 0.55;
+    q.addColorStop(0, pale ? 'rgba(210,210,205,.09)' : 'rgba(0,0,0,.11)'); q.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = q; g.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+  // Rim light where a silhouette meets open ground.
+  g.lineCap = 'round';
+  for (let y = 0; y < m.h; y++) for (let x = 0; x < m.w; x++) {
+    if (!solidAt(x, y)) continue;
+    const t = tileAt(m, x, y), px = x * S, py = y * S;
+    g.strokeStyle = t === T.WALL ? 'rgba(215,215,210,.5)' : 'rgba(215,215,210,.3)'; g.lineWidth = t === T.WALL ? 2 : 1.5; g.beginPath();
+    if (t === T.WALL) { if (!solidAt(x, y - 1)) { g.moveTo(px, py + 1); g.lineTo(px + S, py + 1); } } else {
+      if (!solidAt(x, y - 1)) { g.moveTo(px + 3, py + 1); g.lineTo(px + S - 3, py + 1); }
+      if (!solidAt(x - 1, y)) { g.moveTo(px + 1, py + 3); g.lineTo(px + 1, py + S - 3); }
+    }
+    g.stroke();
+  }
+}
+
+/** A team colour washed out towards grey, so names stay readable without breaking the black-and-white look. */
+export const pale = (hex, k = 0.55) => mixHex(hex, '#d4d4d0', k);
+const mixHex = (hex, to, k) => { const a = parseInt(hex.slice(1), 16), b = parseInt(to.slice(1), 16), f = (s) => Math.round(((a >> s) & 255) * (1 - k) + ((b >> s) & 255) * k); return `rgb(${f(16)},${f(8)},${f(0)})`; };
+
+/**
+ * Top-down silhouette, facing +x before rotation: a black body with a thin rim of light and two pale eyes.
+ * Teammates are told apart by a faint tint in the rim, not by costume.
+ */
 export function person(g, x, y, ang, o) {
-  const { color, hunter, downed, phase = 0, alpha = 1 } = o;
+  const { color, hunter, downed, phase = 0, alpha = 1, t = 0 } = o;
+  const rim = mixHex(color || '#dddddd', '#d8d8d4', 0.6), K = hunter ? 1.22 : 1;
   g.save(); g.globalAlpha *= alpha; g.translate(x, y); g.rotate(ang);
   if (downed) {
-    g.fillStyle = 'rgba(110,10,14,.65)'; g.beginPath(); g.ellipse(0, 1, 17, 11, 0, 0, 7); g.fill();
-    g.fillStyle = shade(color, 0.6); g.beginPath(); g.ellipse(-3, 0, 12, 7, 0, 0, 7); g.fill();
-    g.fillStyle = '#c9a284'; g.beginPath(); g.arc(10, 0, 5.5, 0, 7); g.fill(); g.beginPath(); g.arc(8, 9, 3, 0, 7); g.arc(7, -9, 3, 0, 7); g.fill();
+    g.fillStyle = 'rgba(70,6,8,.7)'; g.beginPath(); g.ellipse(-1, 1, 19, 12, 0, 0, 7); g.fill();
+    g.globalAlpha *= 0.55 + Math.sin(t * 4) * 0.2; g.fillStyle = rim; g.beginPath(); g.ellipse(-3, 0, 13.5, 8.5, 0, 0, 7); g.fill(); g.globalAlpha = alpha;
+    g.fillStyle = '#050506'; g.beginPath(); g.ellipse(-3, 0, 12.5, 7.5, 0, 0, 7); g.fill();
+    g.beginPath(); g.arc(10, 0, 5.4, 0, 7); g.arc(7, 8.5, 2.8, 0, 7); g.arc(7, -8.5, 2.8, 0, 7); g.fill();
     g.restore(); return;
   }
-  g.fillStyle = 'rgba(0,0,0,.45)'; g.beginPath(); g.ellipse(0, 3, 11, 12, 0, 0, 7); g.fill();
-  const w = Math.sin(phase) * 6; g.fillStyle = '#15161a';
-  g.beginPath(); g.ellipse(w, 5, 5, 3.2, 0, 0, 7); g.ellipse(-w, -5, 5, 3.2, 0, 0, 7); g.fill();
-  g.lineWidth = 1.5; g.strokeStyle = 'rgba(0,0,0,.6)';
-  if (hunter) {
-    g.fillStyle = '#101114'; g.fillRect(6, 4.5, 19, 3.4); g.fillStyle = '#d9c98c'; g.fillRect(7, -9, 8, 4); // gun and flashlight
-    g.fillStyle = '#5b1f1f'; g.beginPath(); g.ellipse(0, 0, 8, 12.5, 0, 0, 7); g.fill(); g.stroke();
-    g.fillStyle = '#b08a6c'; g.beginPath(); g.arc(8, 6, 3.2, 0, 7); g.arc(8, -7, 3.2, 0, 7); g.fill();
-    g.fillStyle = '#1d1613'; g.beginPath(); g.arc(0.5, 0, 9, 0, 7); g.fill(); g.fillStyle = '#2f241d'; g.beginPath(); g.arc(-0.5, 0, 5.5, 0, 7); g.fill();
+  const sw = Math.sin(phase) * 6 * K, bob = Math.abs(Math.sin(phase)) * 0.8 + Math.sin(t * 2.2) * 0.35;
+  g.fillStyle = 'rgba(0,0,0,.5)'; g.beginPath(); g.ellipse(1, 4, 11 * K, 12 * K, 0, 0, 7); g.fill();
+  const blob = (fill, d) => { // the same shape twice: a pale rim, then the black body
+    g.fillStyle = fill;
+    g.beginPath(); g.ellipse(sw, 5.4 * K, 5.2 * K + d, 3.3 * K + d, 0, 0, 7); g.ellipse(-sw, -5.4 * K, 5.2 * K + d, 3.3 * K + d, 0, 0, 7); g.fill(); // feet
+    g.beginPath(); g.ellipse(-1, 0, (7.6 + bob * 0.3) * K + d, 11.6 * K + d, 0, 0, 7); g.fill(); // torso
+    g.beginPath(); g.ellipse(5.5 + sw * 0.35, 8.4 * K, 2.7 * K + d, 2.7 * K + d, 0, 0, 7); g.ellipse(5.5 - sw * 0.35, -8.4 * K, 2.7 * K + d, 2.7 * K + d, 0, 0, 7); g.fill(); // hands
+    g.beginPath(); g.arc(1.8, 0, 5.6 * K + d, 0, 7); g.fill(); // head
+  };
+  g.globalAlpha *= 0.85; blob(rim, 1.1); g.globalAlpha = alpha;
+  blob('#040405', 0);
+  if (hunter) { // a long coat, a lamp, and cold red eyes
+    g.fillStyle = '#040405'; g.fillRect(6, 4.5, 20, 3.2);
+    const q = g.createRadialGradient(15, -9.5, 0, 15, -9.5, 15); q.addColorStop(0, 'rgba(255,248,215,.95)'); q.addColorStop(0.25, 'rgba(255,240,190,.4)'); q.addColorStop(1, 'rgba(255,230,170,0)');
+    g.fillStyle = q; g.fillRect(0, -25, 30, 30); g.fillStyle = '#fff8e0'; g.beginPath(); g.arc(15, -9.5, 2.2, 0, 7); g.fill();
+    g.fillStyle = '#ff3b30'; g.beginPath(); g.arc(7.4, 2.2, 1.3, 0, 7); g.arc(7.4, -2.2, 1.3, 0, 7); g.fill();
   } else {
-    g.fillStyle = shade(color, 0.75); g.beginPath(); g.ellipse(0, 0, 7.5, 11, 0, 0, 7); g.fill(); g.stroke();
-    g.fillStyle = color; g.beginPath(); g.ellipse(-1, 0, 4.5, 8, 0, 0, 7); g.fill();
-    g.fillStyle = '#c9a284'; g.beginPath(); g.arc(6, 8, 2.6, 0, 7); g.arc(6, -8, 2.6, 0, 7); g.fill();
-    g.beginPath(); g.arc(1.5, 0, 6, 0, 7); g.fill(); g.fillStyle = '#2a1f1a'; g.beginPath(); g.arc(0, 0, 5.8, 1.1, 5.2); g.fill();
+    g.fillStyle = 'rgba(255,255,255,.18)'; g.beginPath(); g.arc(6.4, 0, 4.2, 0, 7); g.fill();
+    g.fillStyle = '#f4f4ee'; g.beginPath(); g.arc(6.4, 1.9, 1.15, 0, 7); g.arc(6.4, -1.9, 1.15, 0, 7); g.fill();
   }
   g.restore();
 }
